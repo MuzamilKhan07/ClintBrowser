@@ -407,16 +407,16 @@ internal class VideoThumbnailProvider(
 
         val plan = segmentPlan
         if (plan != null) {
-            val bitmap = extractFromSegmentPlan(plan, targetMs, bucket) ?: return null
-            frameCache.put(bucket, bitmap)
-            return VideoThumbnailFrame(bitmap)
+            val image = extractFromSegmentPlan(plan, targetMs, bucket)?.asImageBitmap() ?: return null
+            frameCache.put(bucket, image)
+            return VideoThumbnailFrame(image)
         }
 
         val progressive = progressiveSession
         if (progressive != null && !retrieverFailed) {
-            val bitmap = extractFromProgressive(progressive, targetMs) ?: return null
-            frameCache.put(bucket, bitmap)
-            return VideoThumbnailFrame(bitmap)
+            val image = extractFromProgressive(progressive, targetMs)?.asImageBitmap() ?: return null
+            frameCache.put(bucket, image)
+            return VideoThumbnailFrame(image)
         }
 
         return null

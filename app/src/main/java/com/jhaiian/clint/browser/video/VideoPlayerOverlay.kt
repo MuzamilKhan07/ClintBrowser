@@ -218,6 +218,7 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
     var gestureScrubbing by remember { mutableStateOf(false) }
     var boosting by remember { mutableStateOf(false) }
     var boostRestore by remember { mutableFloatStateOf(1f) }
+    var overlayLeftPx by remember { mutableFloatStateOf(0f) }
     var overlayWidthPx by remember { mutableIntStateOf(0) }
     var overlayBottomPx by remember { mutableFloatStateOf(0f) }
     var seekBarLeftPx by remember { mutableFloatStateOf(0f) }

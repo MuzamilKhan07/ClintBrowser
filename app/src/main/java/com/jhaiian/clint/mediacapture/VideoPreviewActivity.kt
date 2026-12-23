@@ -397,7 +397,7 @@ class VideoPreviewActivity : ClintActivity() {
     }
 
     private fun configureThumbnails(tabId: String?, playMedia: DetectedMedia, detected: List<DetectedMedia>) {
-        val profile = tabId?.let { WebProfiles.profileOfTab(it) }
+        val profile = tabId?.let { WebProfiles.profileOfTab(it) } ?: WebProfiles.DEFAULT_ID
         val baseHeaders = WebProfiles.withMarker(playMedia.requestHeaders, profile)
         video.thumbnailPageUrl = playMedia.pageUrl
         video.thumbnailTracks = detected
