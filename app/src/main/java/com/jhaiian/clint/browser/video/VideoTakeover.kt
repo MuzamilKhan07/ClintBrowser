@@ -14,6 +14,7 @@ import com.jhaiian.clint.browser.MainActivity
 import com.jhaiian.clint.browser.delegates.onVideoCandidates
 import com.jhaiian.clint.browser.delegates.onVideoDetached
 import com.jhaiian.clint.browser.delegates.onVideoState
+import com.jhaiian.clint.browser.delegates.onVideoThumbFrame
 import android.webkit.WebView
 import kotlinx.coroutines.Job
 
@@ -170,6 +171,13 @@ internal class VideoUiState {
     var subtitleJob: Job? = null
     var subtitleAutoPicked = false
     val rejectedSubtitleIds = mutableSetOf<String>()
+    var thumbnailTracks by mutableStateOf<List<VideoThumbnailSource>>(emptyList())
+    var thumbnailJsCues by mutableStateOf<List<VideoThumbnailCue>>(emptyList())
+    var thumbnailMedia by mutableStateOf<List<VideoThumbnailVideoSource>>(emptyList())
+    var thumbnailVideoUrl by mutableStateOf<String?>(null)
+    var thumbnailPageUrl by mutableStateOf("")
+    var thumbnailUserAgent by mutableStateOf("")
+    @Volatile var passiveFrameHandler: ((Long, String?) -> Unit)? = null
 
     fun reset() {
         active = false
@@ -191,6 +199,13 @@ internal class VideoUiState {
         subtitleLoadingId = null
         subtitleAutoPicked = false
         rejectedSubtitleIds.clear()
+        thumbnailTracks = emptyList()
+        thumbnailJsCues = emptyList()
+        thumbnailMedia = emptyList()
+        thumbnailVideoUrl = null
+        thumbnailPageUrl = ""
+        thumbnailUserAgent = ""
+        passiveFrameHandler = null
         pseudo = false
     }
 }
@@ -209,5 +224,10 @@ internal class VideoTakeoverBridge(private val activity: MainActivity, private v
     @JavascriptInterface
     fun detached(frame: String?) {
         activity.runOnUiThread { activity.onVideoDetached(webView) }
+    }
+
+    @JavascriptInterface
+    fun thumbFrame(timeMs: Long, dataUrl: String?) {
+        activity.onVideoThumbFrame(webView, timeMs, dataUrl)
     }
 }

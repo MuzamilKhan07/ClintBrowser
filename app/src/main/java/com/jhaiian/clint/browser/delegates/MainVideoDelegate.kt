@@ -20,6 +20,10 @@ import com.jhaiian.clint.browser.video.VideoPipAction
 import com.jhaiian.clint.browser.video.VideoPlayerController
 import com.jhaiian.clint.browser.video.VideoPlayerSettings
 import com.jhaiian.clint.browser.video.VideoSubtitleCues
+import com.jhaiian.clint.browser.video.VideoThumbnailCue
+import com.jhaiian.clint.browser.video.VideoThumbnailParser
+import com.jhaiian.clint.browser.video.VideoThumbnailSource
+import com.jhaiian.clint.browser.video.VideoThumbnailVideoSource
 import com.jhaiian.clint.browser.video.VideoTrackOption
 import com.jhaiian.clint.browser.video.canEnterVideoPip
 import com.jhaiian.clint.browser.video.registerVideoPipReceiver
@@ -27,6 +31,7 @@ import com.jhaiian.clint.browser.video.setVideoBrightness
 import com.jhaiian.clint.browser.video.toggleVideoRotation
 import com.jhaiian.clint.browser.video.videoBrightness
 import com.jhaiian.clint.browser.video.videoPipParams
+import com.jhaiian.clint.profiles.WebProfiles
 import com.jhaiian.clint.browser.webview.loadJsAsset
 import com.jhaiian.clint.mediacapture.DetectedMedia
 import com.jhaiian.clint.mediacapture.MediaCaptureStore
@@ -129,6 +134,7 @@ internal fun MainActivity.onVideoState(webView: WebView, json: String?) {
     video.active = true
     video.subtitles = subtitleOptions(o.optJSONArray("tt"), o.optString("cs"))
     updateCaptureTrackOptions()
+    updateThumbnailSources(o)
     autoPickCaptureSubtitle()
     if (video.paused) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     else window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -151,6 +157,11 @@ internal fun MainActivity.onVideoState(webView: WebView, json: String?) {
     } else if (video.inPip && wasPaused != video.paused) {
         ignoreErrors { setPictureInPictureParams(videoPipParams(video)) }
     }
+}
+
+internal fun MainActivity.onVideoThumbFrame(webView: WebView, timeMs: Long, dataUrl: String?) {
+    if (!isActiveWebView(webView) || !uiState.isFullscreen) return
+    uiState.video.passiveFrameHandler?.invoke(timeMs, dataUrl)
 }
 
 internal fun MainActivity.onVideoDetached(webView: WebView) {
@@ -445,6 +456,16 @@ private fun MainActivity.loadCaptureSubtitle(optionId: String, announceFailure: 
         video.subtitleLoadingId = null
         video.subtitleJob = null
         if (cues.isEmpty() || VideoSubtitleCues.isThumbnailTrack(cues)) {
+            if (cues.isNotEmpty()) {
+                val thumbSource = VideoThumbnailSource(
+                    url = media.url,
+                    pageUrl = media.pageUrl,
+                    headers = WebProfiles.withMarker(media.requestHeaders, WebProfiles.profileOfTab(tabId))
+                )
+                if (video.thumbnailTracks.none { it.url == thumbSource.url }) {
+                    video.thumbnailTracks = listOf(thumbSource) + video.thumbnailTracks
+                }
+            }
             video.rejectedSubtitleIds += media.id
             video.subtitles = video.subtitles.filter { it.id != optionId }.map { it.copy(selected = it.id == VIDEO_TRACK_OFF) }
             if (announceFailure) Toast.makeText(this@loadCaptureSubtitle, R.string.video_player_subtitle_failed, Toast.LENGTH_SHORT).show()
@@ -453,6 +474,103 @@ private fun MainActivity.loadCaptureSubtitle(optionId: String, announceFailure: 
         }
         val payload = JSONObject().put("id", optionId).put("c", VideoSubtitleCues.toJson(cues))
         videoCommand("subcues", payload.toString())
+    }
+}
+
+private fun MainActivity.updateThumbnailSources(o: JSONObject) {
+    val video = uiState.video
+    val tabId = tabManager.activeTab?.id ?: return
+    val pageUrl = o.optString("pu").ifBlank { tabManager.activeTab?.webView?.url.orEmpty() }
+    val userAgent = o.optString("ua")
+    if (pageUrl.isNotBlank() && video.thumbnailPageUrl != pageUrl) {
+        video.thumbnailPageUrl = pageUrl
+    }
+    if (userAgent.isNotBlank() && video.thumbnailUserAgent != userAgent) {
+        video.thumbnailUserAgent = userAgent
+    }
+    val directSrc = o.optString("src").takeIf {
+        it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+    }
+    if (directSrc != null && video.thumbnailVideoUrl != directSrc) {
+        video.thumbnailVideoUrl = directSrc
+    }
+
+    val baseHeaders = WebProfiles.withMarker(
+        buildMap {
+            if (userAgent.isNotBlank()) put("User-Agent", userAgent)
+            if (pageUrl.startsWith("http://", ignoreCase = true) || pageUrl.startsWith("https://", ignoreCase = true)) {
+                put("Referer", pageUrl)
+            }
+        },
+        WebProfiles.profileOfTab(tabId)
+    )
+
+    val mergedTracks = LinkedHashMap<String, VideoThumbnailSource>()
+    video.thumbnailTracks.forEach { mergedTracks[it.url] = it }
+    val jsTracks = o.optJSONArray("th")
+    if (jsTracks != null) {
+        for (i in 0 until jsTracks.length()) {
+            val url = jsTracks.optString(i).takeIf {
+                it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+            } ?: continue
+            mergedTracks.putIfAbsent(url, VideoThumbnailSource(url, pageUrl, baseHeaders))
+        }
+    }
+    val allCaptured = MediaCaptureStore.observe(tabId).value
+    allCaptured.forEach { media ->
+        if (media.kind == MediaKind.SUBTITLE &&
+            (THUMBNAIL_TRACK.containsMatchIn(media.label.orEmpty() + " " + subtitleFileName(media).orEmpty()) ||
+                VideoThumbnailParser.isLikelyThumbnailTrack(media.url, media.label))
+        ) {
+            val headers = WebProfiles.withMarker(
+                media.requestHeaders.ifEmpty { baseHeaders },
+                WebProfiles.profileOfTab(tabId)
+            )
+            mergedTracks.putIfAbsent(
+                media.url,
+                VideoThumbnailSource(media.url, media.pageUrl.ifBlank { pageUrl }, headers)
+            )
+        }
+    }
+    if (mergedTracks.size != video.thumbnailTracks.size) {
+        video.thumbnailTracks = mergedTracks.values.toList()
+    }
+
+    val jsCuesJson = o.optJSONArray("tc")
+    if (jsCuesJson != null && jsCuesJson.length() > 0) {
+        val parsed = VideoThumbnailParser.parseJsCues(jsCuesJson, pageUrl)
+        if (parsed.isNotEmpty() && parsed.size != video.thumbnailJsCues.size) {
+            video.thumbnailJsCues = parsed
+        }
+    }
+
+    val group = captureVideoGroup()
+    val candidateVideos = if (group.isNotEmpty()) group else {
+        val pageSeconds = video.durationMs / 1000.0
+        allCaptured.filter { media ->
+            val seconds = media.durationSeconds
+            media.kind == MediaKind.VIDEO && !media.isLive &&
+                (seconds == null || seconds <= 0.0 || pageSeconds <= 0.0 || kotlin.math.abs(seconds - pageSeconds) < 3.0)
+        }
+    }
+    val nextMedia = candidateVideos
+        .sortedWith(compareBy<DetectedMedia> { it.height ?: Int.MAX_VALUE }.thenBy { it.bandwidthBitsPerSec ?: Long.MAX_VALUE })
+        .map { media ->
+            VideoThumbnailVideoSource(
+                url = media.url,
+                format = media.format,
+                groupUrl = media.groupUrl,
+                pageUrl = media.pageUrl.ifBlank { pageUrl },
+                headers = WebProfiles.withMarker(media.requestHeaders.ifEmpty { baseHeaders }, WebProfiles.profileOfTab(tabId)),
+                isLive = media.isLive,
+                width = media.width,
+                height = media.height,
+                bandwidthBitsPerSec = media.bandwidthBitsPerSec,
+                representationId = media.representationId
+            )
+        }
+    if (nextMedia != video.thumbnailMedia) {
+        video.thumbnailMedia = nextMedia
     }
 }
 

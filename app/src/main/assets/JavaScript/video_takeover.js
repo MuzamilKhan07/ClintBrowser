@@ -23,6 +23,187 @@
   var sheet = null, styleEl = null;
   var blur = null;
   var subs = new WeakMap();
+  var THUMB_RE = /thumb|thumbnail|sprite|storyboard|scrub|trickplay|preview|\.bif\b/i;
+  var IMG_RE = /\.(?:jpe?g|png|webp|gif|avif|bmp)(?:[?#]|$)|#xywh=/i;
+  var thumbTimer = 0, thumbCanvas = null, thumbCtx = null, thumbSrc = "", thumbTainted = false, thumbCount = 0;
+  var thumbBuckets = {}, lastThumbSig = "";
+
+  function absUrl(u) {
+    if (!u || typeof u !== "string") return "";
+    var s = u.trim();
+    if (!s || /^(blob|data|javascript|about):/i.test(s)) return "";
+    try {
+      var r = new URL(s, document.baseURI);
+      return r.protocol === "http:" || r.protocol === "https:" ? r.href : "";
+    } catch (e) { return ""; }
+  }
+
+  function pushThumbUrl(out, seen, raw) {
+    var u = absUrl(raw);
+    if (!u || seen[u] || out.length >= 12) return;
+    seen[u] = 1;
+    out.push(u);
+  }
+
+  function collectThumbTracks(v) {
+    var out = [], seen = {};
+    try {
+      var els = v.getElementsByTagName("track");
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        var kind = (el.getAttribute("kind") || "").toLowerCase();
+        var src = el.getAttribute("src") || el.src || "";
+        var label = el.getAttribute("label") || "";
+        if (kind === "thumbnails" || kind === "metadata" || THUMB_RE.test(src + " " + label)) {
+          pushThumbUrl(out, seen, src);
+        }
+      }
+    } catch (e) {}
+    try {
+      var jw = window.jwplayer;
+      if (typeof jw === "function") {
+        for (var j = 0; j < 4; j++) {
+          var p = jw(j);
+          if (!p) break;
+          var cfg = typeof p.getConfig === "function" ? p.getConfig() : null;
+          var list = (cfg && cfg.tracks) || [];
+          for (var k = 0; k < list.length; k++) {
+            var tr = list[k];
+            if (tr && (String(tr.kind || "").toLowerCase() === "thumbnails" || THUMB_RE.test((tr.file || "") + " " + (tr.label || "")))) {
+              pushThumbUrl(out, seen, tr.file);
+            }
+          }
+          var pl = typeof p.getPlaylist === "function" ? p.getPlaylist() : null;
+          if (pl && pl.length) {
+            for (var m = 0; m < pl.length && m < 10; m++) {
+              var tracks = pl[m] && pl[m].tracks;
+              if (!tracks) continue;
+              for (var n = 0; n < tracks.length; n++) {
+                var ptr = tracks[n];
+                if (ptr && (String(ptr.kind || "").toLowerCase() === "thumbnails" || THUMB_RE.test((ptr.file || "") + " " + (ptr.label || "")))) {
+                  pushThumbUrl(out, seen, ptr.file);
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {}
+    try {
+      var vjs = window.videojs;
+      var players = vjs && typeof vjs.getPlayers === "function" ? vjs.getPlayers() : null;
+      if (players) {
+        var keys = Object.keys(players);
+        for (var q = 0; q < keys.length && q < 4; q++) {
+          var vpl = players[keys[q]];
+          var opts = vpl && vpl.options_;
+          if (opts && opts.tracks) {
+            for (var r = 0; r < opts.tracks.length; r++) {
+              var ot = opts.tracks[r];
+              if (ot && (String(ot.kind || "").toLowerCase() === "thumbnails" || THUMB_RE.test((ot.src || "") + " " + (ot.label || "")))) {
+                pushThumbUrl(out, seen, ot.src);
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {}
+    try {
+      var plyr = window.player;
+      if (plyr && plyr.config && plyr.config.previewThumbnails && plyr.config.previewThumbnails.src) {
+        var psrc = plyr.config.previewThumbnails.src;
+        if (typeof psrc === "string") pushThumbUrl(out, seen, psrc);
+        else if (Array.isArray(psrc)) {
+          for (var s = 0; s < psrc.length; s++) pushThumbUrl(out, seen, psrc[s]);
+        }
+      }
+    } catch (e) {}
+    return out;
+  }
+
+  function resolveCuePayload(payload, baseUrl) {
+    var m = payload.match(/#xywh=[^\s]*/i);
+    var rawUrl = m ? payload.slice(0, m.index).trim() : payload.split("#")[0].trim();
+    var frag = m ? m[0] : "";
+    if (!rawUrl || /^(blob|data|javascript|about):/i.test(rawUrl)) return payload;
+    try {
+      return new URL(rawUrl, baseUrl || document.baseURI).href.split("#")[0] + frag;
+    } catch (e) {
+      return payload;
+    }
+  }
+
+  function collectThumbCues(v) {
+    var out = [];
+    try {
+      for (var i = 0; i < v.textTracks.length; i++) {
+        var t = v.textTracks[i];
+        if (!t || (t.kind !== "metadata" && t.kind !== "thumbnails")) continue;
+        var cues = t.cues;
+        if (!cues || !cues.length) continue;
+        var base = absUrl(trackSrc(v, t)) || document.baseURI;
+        var imgCount = 0;
+        var limit = Math.min(cues.length, 1200);
+        var buf = [];
+        for (var j = 0; j < limit; j++) {
+          var c = cues[j];
+          var txt = c && typeof c.text === "string" ? c.text.trim() : "";
+          if (!txt) continue;
+          if (IMG_RE.test(txt)) imgCount++;
+          buf.push([c.startTime, c.endTime, resolveCuePayload(txt, base)]);
+        }
+        if (buf.length && imgCount * 2 >= buf.length) {
+          out = buf;
+          break;
+        }
+      }
+    } catch (e) {}
+    return out;
+  }
+
+  function resetPassiveThumb(src) {
+    if (src === thumbSrc) return;
+    thumbSrc = src;
+    thumbTainted = false;
+    thumbCount = 0;
+    thumbBuckets = {};
+    lastThumbSig = "";
+  }
+
+  function capturePassiveThumb() {
+    var v = act;
+    if (!v || !B.thumbFrame || thumbTainted || thumbCount >= 96) return;
+    if (v.paused || v.ended || v.readyState < 2 || !(v.videoWidth > 0) || !(v.videoHeight > 0)) return;
+    var dur = v.duration;
+    if (!isFinite(dur) || dur <= 0) return;
+    var src = v.currentSrc || v.src || "";
+    resetPassiveThumb(src);
+    if (thumbTainted) return;
+    var step = dur <= 120 ? 1 : dur <= 600 ? 2 : dur <= 1800 ? 4 : 6;
+    var bucket = Math.floor((v.currentTime || 0) / step) * step;
+    if (thumbBuckets[bucket]) return;
+    try {
+      var w = 192;
+      var h = Math.max(1, Math.round(w * v.videoHeight / v.videoWidth));
+      if (h > 192) { h = 192; w = Math.max(1, Math.round(h * v.videoWidth / v.videoHeight)); }
+      if (!thumbCanvas) {
+        thumbCanvas = document.createElement("canvas");
+        thumbCtx = thumbCanvas.getContext("2d");
+      }
+      if (!thumbCtx) return;
+      if (thumbCanvas.width !== w) thumbCanvas.width = w;
+      if (thumbCanvas.height !== h) thumbCanvas.height = h;
+      thumbCtx.drawImage(v, 0, 0, w, h);
+      var dataUrl = thumbCanvas.toDataURL("image/jpeg", 0.6);
+      if (dataUrl && dataUrl.length < 160000) {
+        thumbBuckets[bucket] = 1;
+        thumbCount++;
+        B.thumbFrame(Math.round(bucket * 1000), dataUrl);
+      }
+    } catch (e) {
+      thumbTainted = true;
+    }
+  }
 
   function ownTrack(v) {
     var o = subs.get(v);
@@ -231,7 +412,7 @@
         tt.push({ i: i, l: k.label || "", g: k.language || "", s: trackSrc(v, k), on: k.mode === "showing" });
       }
     } catch (e) {}
-    call("state", JSON.stringify({
+    var payload = {
       tt: tt,
       cs: cs,
       p: v.paused || v.ended,
@@ -242,7 +423,24 @@
       w: v.videoWidth || 0,
       h: v.videoHeight || 0,
       f: fit
-    }));
+    };
+    try {
+      var rawSrc = v.currentSrc || v.src || "";
+      resetPassiveThumb(rawSrc);
+      var directSrc = absUrl(rawSrc);
+      if (directSrc) payload.src = directSrc;
+      payload.pu = location.href || "";
+      payload.ua = navigator.userAgent || "";
+      var th = collectThumbTracks(v);
+      var tc = collectThumbCues(v);
+      var sig = directSrc + "|" + th.join(",") + "|" + tc.length;
+      if (sig !== lastThumbSig) {
+        lastThumbSig = sig;
+        if (th.length) payload.th = th;
+        if (tc.length) payload.tc = tc;
+      }
+    } catch (e) {}
+    call("state", JSON.stringify(payload));
   }
 
   function attach(target) {
@@ -265,7 +463,10 @@
     markAncestors(v, true);
     document.documentElement.setAttribute("data-clint-vt-solo", "");
     blockExit(true);
+    lastThumbSig = "";
     timer = setInterval(push, 500);
+    thumbTimer = setInterval(capturePassiveThumb, 3000);
+    capturePassiveThumb();
     push();
   }
 
@@ -276,6 +477,9 @@
     try { setOwnSub(v, null); } catch (e) {}
     clearBlur();
     clearInterval(timer);
+    clearInterval(thumbTimer);
+    thumbTimer = 0;
+    lastThumbSig = "";
     clearTimeout(resumeTimer);
     try { delete v.pause; } catch (e) {}
     blockExit(false);

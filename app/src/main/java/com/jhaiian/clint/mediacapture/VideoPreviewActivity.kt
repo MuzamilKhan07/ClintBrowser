@@ -55,10 +55,14 @@ import com.jhaiian.clint.browser.video.VideoPipAction
 import com.jhaiian.clint.browser.video.VideoPlayerController
 import com.jhaiian.clint.browser.video.VideoPlayerOverlay
 import com.jhaiian.clint.browser.video.VideoPlayerSettings
+import com.jhaiian.clint.browser.video.VideoThumbnailParser
+import com.jhaiian.clint.browser.video.VideoThumbnailSource
+import com.jhaiian.clint.browser.video.VideoThumbnailVideoSource
 import com.jhaiian.clint.browser.video.VideoTrackOption
 import com.jhaiian.clint.browser.video.VIDEO_TRACK_AUTO
 import com.jhaiian.clint.browser.video.VIDEO_TRACK_OFF
 import com.jhaiian.clint.browser.video.VideoUiState
+import com.jhaiian.clint.profiles.WebProfiles
 import com.jhaiian.clint.browser.video.canEnterVideoPip
 import com.jhaiian.clint.browser.video.registerVideoPipReceiver
 import com.jhaiian.clint.browser.video.setVideoBrightness
@@ -383,12 +387,47 @@ class VideoPreviewActivity : ClintActivity() {
         player = exo
         video.paused = false
         video.fit = VideoPlayerSettings.fit(this)
+        configureThumbnails(tabId, playMedia, detected)
 
         setContent {
             ClintComposeTheme {
                 PreviewScreen(exo)
             }
         }
+    }
+
+    private fun configureThumbnails(tabId: String?, playMedia: DetectedMedia, detected: List<DetectedMedia>) {
+        val profile = tabId?.let { WebProfiles.profileOfTab(it) }
+        val baseHeaders = WebProfiles.withMarker(playMedia.requestHeaders, profile)
+        video.thumbnailPageUrl = playMedia.pageUrl
+        video.thumbnailTracks = detected
+            .filter { it.kind == MediaKind.SUBTITLE && VideoThumbnailParser.isLikelyThumbnailTrack(it.url, it.label) }
+            .map {
+                VideoThumbnailSource(
+                    url = it.url,
+                    pageUrl = it.pageUrl.ifBlank { playMedia.pageUrl },
+                    headers = WebProfiles.withMarker(it.requestHeaders.ifEmpty { baseHeaders }, profile)
+                )
+            }
+        val candidates = (listOf(playMedia) + alternates)
+            .distinctBy { "${it.url}|${it.representationId}" }
+            .sortedWith(compareBy<DetectedMedia> { it.height ?: Int.MAX_VALUE }.thenBy { it.bandwidthBitsPerSec ?: Long.MAX_VALUE })
+        video.thumbnailMedia = candidates.map { item ->
+            VideoThumbnailVideoSource(
+                url = item.url,
+                format = item.format,
+                groupUrl = item.groupUrl,
+                pageUrl = item.pageUrl.ifBlank { playMedia.pageUrl },
+                headers = WebProfiles.withMarker(item.requestHeaders.ifEmpty { baseHeaders }, profile),
+                isLive = item.isLive,
+                width = item.width,
+                height = item.height,
+                bandwidthBitsPerSec = item.bandwidthBitsPerSec,
+                representationId = item.representationId
+            )
+        }
+        val isProgressive = playMedia.format.uppercase(Locale.ROOT) !in setOf("HLS", "DASH")
+        video.thumbnailVideoUrl = if (isProgressive) playMedia.url else null
     }
 
     private val playerListener = object : Player.Listener {

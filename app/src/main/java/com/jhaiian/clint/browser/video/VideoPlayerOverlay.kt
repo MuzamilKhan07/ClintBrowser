@@ -61,6 +61,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
@@ -76,10 +77,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -212,12 +215,52 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
     var feedbackStamp by remember { mutableIntStateOf(0) }
     var touchStamp by remember { mutableIntStateOf(0) }
     var scrubMs by remember { mutableStateOf<Long?>(null) }
+    var gestureScrubbing by remember { mutableStateOf(false) }
     var boosting by remember { mutableStateOf(false) }
     var boostRestore by remember { mutableFloatStateOf(1f) }
+    var overlayWidthPx by remember { mutableIntStateOf(0) }
+    var overlayBottomPx by remember { mutableFloatStateOf(0f) }
+    var seekBarLeftPx by remember { mutableFloatStateOf(0f) }
+    var seekBarTopPx by remember { mutableFloatStateOf(0f) }
+    var seekBarWidthPx by remember { mutableFloatStateOf(0f) }
+    val density = LocalDensity.current
+    val thumbnailProvider = remember(context) { VideoThumbnailProvider(context.applicationContext) }
     val title = controller.title
 
-    LaunchedEffect(controlsVisible, video.paused, touchStamp, panel, locked) {
-        if (controlsVisible && panel == null && (locked || !video.paused)) {
+    DisposableEffect(thumbnailProvider, video) {
+        video.passiveFrameHandler = { timeMs, dataUrl -> thumbnailProvider.onPassiveFrame(timeMs, dataUrl) }
+        onDispose {
+            video.passiveFrameHandler = null
+            thumbnailProvider.release()
+        }
+    }
+    LaunchedEffect(
+        video.durationMs,
+        video.videoWidth,
+        video.videoHeight,
+        video.thumbnailTracks,
+        video.thumbnailJsCues,
+        video.thumbnailMedia,
+        video.thumbnailVideoUrl,
+        video.thumbnailPageUrl,
+        video.thumbnailUserAgent
+    ) {
+        thumbnailProvider.updateSources(
+            durationMs = video.durationMs,
+            videoWidth = video.videoWidth,
+            videoHeight = video.videoHeight,
+            tracks = video.thumbnailTracks,
+            jsCues = video.thumbnailJsCues,
+            mediaSources = video.thumbnailMedia,
+            directVideoUrl = video.thumbnailVideoUrl,
+            pageUrl = video.thumbnailPageUrl,
+            userAgent = video.thumbnailUserAgent,
+            currentPositionMs = video.positionMs
+        )
+    }
+
+    LaunchedEffect(controlsVisible, video.paused, touchStamp, panel, locked, scrubMs) {
+        if (controlsVisible && panel == null && scrubMs == null && (locked || !video.paused)) {
             delay(if (locked) 2000L else hideDelayMs)
             controlsVisible = false
         }
@@ -242,7 +285,16 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
         feedbackStamp++
     }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                val pos = coords.positionInRoot()
+                overlayLeftPx = pos.x
+                overlayWidthPx = coords.size.width
+                overlayBottomPx = pos.y + coords.size.height
+            }
+    ) {
         Box(
             Modifier
                 .fillMaxSize()
@@ -289,15 +341,21 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
                             mode = 0
                         },
                         onDragEnd = {
-                            if (mode == 1) scrubMs?.let { controller.seek(it) }
+                            if (mode == 1) {
+                                scrubMs?.let { controller.seek(it) }
+                                thumbnailProvider.onScrubEnd()
+                            }
                             if (rememberLevels) {
                                 if (mode == 2) VideoPlayerSettings.saveBrightness(context, controller.brightness())
                                 if (mode == 3) VideoPlayerSettings.saveVolume(context, audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume)
                             }
+                            gestureScrubbing = false
                             scrubMs = null
                             mode = 0
                         },
                         onDragCancel = {
+                            if (mode == 1) thumbnailProvider.onScrubEnd()
+                            gestureScrubbing = false
                             scrubMs = null
                             mode = 0
                         },
@@ -317,8 +375,9 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
                             when (mode) {
                                 1 -> {
                                     val target = (startPosition + (total.x / size.width * 90_000f).toLong()).coerceIn(0L, video.durationMs.coerceAtLeast(0L))
+                                    gestureScrubbing = true
                                     scrubMs = target
-                                    showFeedback(context.getString(R.string.video_player_time, formatMediaPreviewClock(target), formatMediaPreviewClock(video.durationMs)))
+                                    thumbnailProvider.onScrub(target)
                                 }
                                 2 -> {
                                     val value = (startBrightness - total.y / size.height).coerceIn(0.01f, 1f)
@@ -464,13 +523,24 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
                                 value = (position.toFloat() / video.durationMs).coerceIn(0f, 1f),
                                 onValueChange = {
                                     touchStamp++
-                                    scrubMs = (it * video.durationMs).toLong()
+                                    val target = (it * video.durationMs).toLong().coerceIn(0L, video.durationMs)
+                                    gestureScrubbing = false
+                                    scrubMs = target
+                                    thumbnailProvider.onScrub(target)
                                 },
                                 onValueChangeFinished = {
                                     scrubMs?.let { controller.seek(it) }
                                     scrubMs = null
+                                    thumbnailProvider.onScrubEnd()
                                 },
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .onGloballyPositioned { coords ->
+                                        val pos = coords.positionInRoot()
+                                        seekBarLeftPx = pos.x
+                                        seekBarTopPx = pos.y
+                                        seekBarWidthPx = coords.size.width.toFloat()
+                                    }
                             )
                         } else {
                             Text(
@@ -550,6 +620,35 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
                     tint = if (locked) activeColor else iconColor
                 )
             }
+        }
+
+        if (video.durationMs > 0) {
+            val activeScrub = scrubMs
+            val showPreview = activeScrub != null
+            val displayMs = activeScrub ?: video.positionMs
+            val fraction = (displayMs.toFloat() / video.durationMs).coerceIn(0f, 1f)
+            val gapPx = with(density) { 10.dp.toPx() }
+            val fallbackBottomPx = with(density) { 96.dp.toPx() }
+            val anchorYOffset = if (controlsVisible && !gestureScrubbing && seekBarTopPx > 0f && overlayBottomPx > seekBarTopPx) {
+                overlayBottomPx - seekBarTopPx + gapPx
+            } else {
+                fallbackBottomPx
+            }
+            val anchorX = if (controlsVisible && !gestureScrubbing && seekBarWidthPx > 0f) {
+                (seekBarLeftPx - overlayLeftPx) + fraction * seekBarWidthPx
+            } else {
+                overlayWidthPx / 2f
+            }
+            VideoSeekPreviewCard(
+                visible = showPreview,
+                timeMs = displayMs,
+                anchorCenterXPx = anchorX,
+                containerWidthPx = overlayWidthPx,
+                preview = thumbnailProvider.state,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .graphicsLayer { translationY = -anchorYOffset }
+            )
         }
 
         if (boosting) {

@@ -1,0 +1,120 @@
+name: Build Clint Browser APK
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'fastlane/**'
+      - 'Update/**'
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build variant to compile'
+        required: true
+        type: choice
+        default: debug
+        options:
+          - debug
+          - release
+      abi:
+        description: 'Target ABI'
+        required: true
+        type: choice
+        default: arm64-v8a
+        options:
+          - arm64-v8a
+          - universal
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Cache Gradle Wrapper JAR
+        id: cache-wrapper-jar
+        uses: actions/cache@v5
+        with:
+          path: gradle/wrapper/gradle-wrapper.jar
+          key: gradle-wrapper-jar-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
+
+      - name: Provision Gradle Wrapper JAR
+        if: steps.cache-wrapper-jar.outputs.cache-hit != 'true'
+        run: |
+          GRADLE_VERSION=$(grep -oP '(?<=gradle-)[0-9]+\.[0-9]+(\.[0-9]+)?(?=-bin\.zip)' gradle/wrapper/gradle-wrapper.properties)
+          cp gradle/wrapper/gradle-wrapper.properties /tmp/gradle-wrapper.properties.bak
+          curl -fL -o /tmp/gradle-bin.zip "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+          unzip -q /tmp/gradle-bin.zip -d /tmp/gradle-dist
+          "/tmp/gradle-dist/gradle-${GRADLE_VERSION}/bin/gradle" wrapper --gradle-version "$GRADLE_VERSION" --distribution-type bin
+          cp /tmp/gradle-wrapper.properties.bak gradle/wrapper/gradle-wrapper.properties
+
+      - name: Grant Execute Permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Configure optional release signing
+        if: inputs.build_type == 'release'
+        env:
+          KEYSTORE_B64: ${{ secrets.BASE_64_SIGNING_KEY }}
+          LOCAL_PROPS: ${{ secrets.LOCAL_PROPERTIES }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$LOCAL_PROPS" ]; then
+            printf '%s' "$KEYSTORE_B64" | tr -d '\n' | base64 -d > app/release_keystore.jks
+            printf '%s\n' "$LOCAL_PROPS" > local.properties
+            echo "Release signing configured from repository secrets."
+          else
+            echo "::warning::Signing secrets not set; building unsigned release APK."
+          fi
+
+      - name: Resolve Gradle task and arguments
+        id: cfg
+        run: |
+          BUILD_TYPE="${{ inputs.build_type || 'debug' }}"
+          ABI="${{ inputs.abi || 'arm64-v8a' }}"
+          if [ "$BUILD_TYPE" = "release" ]; then
+            TASK="assembleGithubRelease"
+          else
+            TASK="assembleGithubDebug"
+          fi
+          ARGS=""
+          if [ "$ABI" = "arm64-v8a" ]; then
+            ARGS="-PonlyAbi=arm64-v8a"
+          fi
+          echo "build_type=$BUILD_TYPE" >> "$GITHUB_OUTPUT"
+          echo "abi=$ABI" >> "$GITHUB_OUTPUT"
+          echo "task=$TASK" >> "$GITHUB_OUTPUT"
+          echo "args=$ARGS" >> "$GITHUB_OUTPUT"
+
+      - name: Build APK
+        run: ./gradlew ${{ steps.cfg.outputs.task }} ${{ steps.cfg.outputs.args }} --stacktrace
+
+      - name: List generated APKs
+        run: find "app/build/outputs/apk/github/${{ steps.cfg.outputs.build_type }}" -name "*.apk" | sort
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Clint-${{ steps.cfg.outputs.build_type }}-${{ steps.cfg.outputs.abi }}
+          path: app/build/outputs/apk/github/${{ steps.cfg.outputs.build_type }}/*.apk
+          if-no-files-found: error
+          retention-days: 30
