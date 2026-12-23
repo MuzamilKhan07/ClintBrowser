@@ -57,6 +57,7 @@ import kotlinx.coroutines.withContext
 
 private val CANDIDATE_ID = Regex("[a-z0-9-]{1,48}")
 private const val CAPTURE_PREFIX = "cap:"
+private const val JS_AUDIO_PREFIX = "js:"
 private const val SUBTITLE_PREFIX = "sub:"
 private const val CAPTURE_SUBTITLE_PREFIX = "capsub:"
 
@@ -133,7 +134,7 @@ internal fun MainActivity.onVideoState(webView: WebView, json: String?) {
     video.videoHeight = o.optInt("h")
     video.active = true
     video.subtitles = subtitleOptions(o.optJSONArray("tt"), o.optString("cs"))
-    updateCaptureTrackOptions()
+    updateCaptureTrackOptions(o.optJSONArray("at"))
     updateThumbnailSources(o)
     autoPickCaptureSubtitle()
     if (video.paused) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -349,9 +350,25 @@ internal fun MainActivity.videoPlayerController(): VideoPlayerController = objec
         if (id.startsWith(CAPTURE_PREFIX)) handOffToNativePlayer(id.removePrefix(CAPTURE_PREFIX), null, autoQuality = false)
     }
     override fun selectAudio(id: String) {
+        val video = uiState.video
+        if (id.startsWith(JS_AUDIO_PREFIX)) {
+            val index = id.removePrefix(JS_AUDIO_PREFIX).toIntOrNull() ?: return
+            video.selectedAudioId = id
+            video.audioTracks = video.audioTracks.map { it.copy(selected = it.id == id) }
+            videoCommand("audio", index.toString())
+            return
+        }
+        if (id == VIDEO_TRACK_AUTO) {
+            video.selectedAudioId = null
+            video.audioTracks = video.audioTracks.map { it.copy(selected = it.id == id) }
+            return
+        }
         if (!id.startsWith(CAPTURE_PREFIX)) return
-        val video = captureVideoGroup().firstOrNull() ?: return
-        handOffToNativePlayer(video.id, id.removePrefix(CAPTURE_PREFIX), autoQuality = true)
+        val targetVideo = captureVideoGroup().firstOrNull()
+            ?: MediaCaptureStore.observe(tabManager.activeTab?.id ?: return).value.firstOrNull { it.kind == MediaKind.VIDEO && !it.isLive }
+            ?: return
+        video.selectedAudioId = id
+        handOffToNativePlayer(targetVideo.id, id.removePrefix(CAPTURE_PREFIX), autoQuality = true)
     }
     override fun selectSubtitle(id: String) = selectVideoSubtitle(id, announceFailure = true)
 }
@@ -591,7 +608,7 @@ private fun MainActivity.captureQualityLabel(media: DetectedMedia): String =
         ?: media.label?.takeIf { it.isNotBlank() }
         ?: media.format
 
-private fun MainActivity.updateCaptureTrackOptions() {
+private fun MainActivity.updateCaptureTrackOptions(jsAudioJson: JSONArray? = null) {
     val video = uiState.video
     val tabId = tabManager.activeTab?.id ?: return
     val group = captureVideoGroup()
@@ -600,10 +617,46 @@ private fun MainActivity.updateCaptureTrackOptions() {
         listOf(VideoTrackOption(VIDEO_TRACK_AUTO, auto, true)) +
             group.map { VideoTrackOption(CAPTURE_PREFIX + it.id, captureQualityLabel(it), false) }
     }
-    val audios = group.firstOrNull()?.let { compatibleAudioTracks(it, MediaCaptureStore.observe(tabId).value) }.orEmpty()
+
+    val jsAudios = jsAudioJson?.let { list ->
+        (0 until list.length()).mapNotNull { idx ->
+            val item = list.optJSONObject(idx) ?: return@mapNotNull null
+            val trackIndex = item.optInt("i", idx)
+            val id = JS_AUDIO_PREFIX + trackIndex
+            val label = trackLanguageName(item.optString("l"), item.optString("g"))
+                ?: getString(R.string.video_player_track, idx + 1)
+            VideoTrackOption(id, label, item.optBoolean("on"))
+        }
+    }.orEmpty()
+
+    if (jsAudios.size > 1) {
+        val selectedId = video.selectedAudioId?.takeIf { sel -> jsAudios.any { it.id == sel } }
+        video.audioTracks = if (selectedId != null) {
+            jsAudios.map { it.copy(selected = it.id == selectedId) }
+        } else {
+            val hasAnyActive = jsAudios.any { it.selected }
+            if (hasAnyActive) jsAudios else jsAudios.mapIndexed { n, opt -> opt.copy(selected = n == 0) }
+        }
+        return
+    }
+
+    val allMedia = MediaCaptureStore.observe(tabId).value
+    val primaryVideo = group.firstOrNull()
+    val audios = primaryVideo?.let { pv ->
+        compatibleAudioTracks(pv, allMedia).ifEmpty {
+            val groupUrl = pv.groupUrl
+            if (groupUrl.isNullOrBlank()) emptyList()
+            else allMedia.filter { it.kind == MediaKind.AUDIO && it.groupUrl == groupUrl }
+                .sortedByDescending { it.isDefaultTrack }
+        }
+    }.orEmpty()
     video.audioTracks = if (audios.size < 2) emptyList() else {
-        listOf(VideoTrackOption(VIDEO_TRACK_AUTO, auto, true)) +
-            audios.mapIndexed { n, audio -> VideoTrackOption(CAPTURE_PREFIX + audio.id, audioTrackName(audio) ?: getString(R.string.video_player_track, n + 1), false) }
+        val selected = video.selectedAudioId?.takeIf { sel -> audios.any { CAPTURE_PREFIX + it.id == sel } }
+        listOf(VideoTrackOption(VIDEO_TRACK_AUTO, auto, selected == null)) +
+            audios.mapIndexed { n, audio ->
+                val id = CAPTURE_PREFIX + audio.id
+                VideoTrackOption(id, audioTrackName(audio) ?: getString(R.string.video_player_track, n + 1), id == selected)
+            }
     }
 }
 

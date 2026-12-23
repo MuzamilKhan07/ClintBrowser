@@ -163,6 +163,7 @@ internal class VideoUiState {
     var qualities by mutableStateOf<List<VideoTrackOption>>(emptyList())
     var audioTracks by mutableStateOf<List<VideoTrackOption>>(emptyList())
     var subtitles by mutableStateOf<List<VideoTrackOption>>(emptyList())
+    var selectedAudioId by mutableStateOf<String?>(null)
     var pipPending = false
     var pipRequestedAt = 0L
     var resumeAfterPip = false
@@ -191,6 +192,7 @@ internal class VideoUiState {
         qualities = emptyList()
         audioTracks = emptyList()
         subtitles = emptyList()
+        selectedAudioId = null
         pipPending = false
         resumeAfterPip = false
         levelsRestored = false

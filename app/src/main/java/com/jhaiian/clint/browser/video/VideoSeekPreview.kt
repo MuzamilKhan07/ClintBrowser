@@ -1,16 +1,13 @@
 package com.jhaiian.clint.browser.video
 
-import androidx.compose.animation.AnimatedVisibility
+import android.view.TextureView
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -42,6 +40,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.jhaiian.clint.mediacapture.formatMediaPreviewClock
 import kotlin.math.roundToInt
 
@@ -52,58 +51,95 @@ internal fun VideoSeekPreviewCard(
     anchorCenterXPx: Float,
     containerWidthPx: Int,
     preview: VideoThumbnailPreviewState,
+    scrubPlayer: VideoScrubPlayer? = null,
+    preferCachedFrame: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
-    val ratio = preview.aspectRatio.coerceIn(0.65f, 2.39f)
-    val maxWidthDp = if (screenWidthDp >= 520) 172f else 148f
-    val maxHeightDp = 112f
-    val rawHeightDp = maxWidthDp / ratio
-    val cardHeightDp = rawHeightDp.coerceAtMost(maxHeightDp)
-    val cardWidthDp = (cardHeightDp * ratio).coerceAtMost(maxWidthDp)
-    val showFrameBox = preview.frame != null || preview.loading
+    val useLivePlayer = scrubPlayer != null && !preview.hasStoryboard && scrubPlayer.active
+    val liveFrameReady = useLivePlayer && scrubPlayer.hasLiveFrame
+    val effectiveRatio = when {
+        preview.hasStoryboard -> preview.aspectRatio
+        useLivePlayer && scrubPlayer.hasLiveFrame -> scrubPlayer.videoAspectRatio
+        else -> preview.aspectRatio
+    }.coerceIn(0.65f, 2.39f)
 
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(tween(80)) + scaleIn(
-            initialScale = 0.92f,
-            transformOrigin = TransformOrigin(0.5f, 1f),
-            animationSpec = tween(100)
-        ),
-        exit = fadeOut(tween(110)) + scaleOut(
-            targetScale = 0.95f,
-            transformOrigin = TransformOrigin(0.5f, 1f),
-            animationSpec = tween(110)
-        ),
+    val maxWidthDp = if (screenWidthDp >= 520) 176f else 152f
+    val maxHeightDp = 114f
+    val rawHeightDp = maxWidthDp / effectiveRatio
+    val cardHeightDp = rawHeightDp.coerceAtMost(maxHeightDp)
+    val cardWidthDp = (cardHeightDp * effectiveRatio).coerceAtMost(maxWidthDp)
+    val showFrameBox = preview.frame != null || liveFrameReady || preview.loading || (useLivePlayer && preview.hasSource)
+
+    // Keep TextureView permanently mounted while scrubbing engine is active so SurfaceTexture never
+    // tears down/recreates between drags (zero black flash, instant first frame).
+    val animAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(if (visible) 75 else 110),
+        label = "previewAlpha"
+    )
+    val animScale by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.93f,
+        animationSpec = tween(if (visible) 90 else 110),
+        label = "previewScale"
+    )
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier.graphicsLayer {
+            alpha = animAlpha
+            scaleX = animScale
+            scaleY = animScale
+            transformOrigin = TransformOrigin(0.5f, 1f)
             val width = size.width
             val maxX = (containerWidthPx - width).coerceAtLeast(0f)
             translationX = (anchorCenterXPx - width / 2f).coerceIn(0f, maxX)
         }
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            if (showFrameBox) {
-                val shape = RoundedCornerShape(10.dp)
-                Box(
-                    modifier = Modifier
-                        .size(width = cardWidthDp.dp, height = cardHeightDp.dp)
-                        .shadow(10.dp, shape, clip = false)
-                        .clip(shape)
-                        .background(Color.Black)
-                        .border(1.5.dp, Color.White.copy(alpha = 0.9f), shape)
-                ) {
-                    val frame = preview.frame
-                    if (frame != null) {
-                        ThumbnailFrameCanvas(frame, Modifier.fillMaxSize())
-                    } else {
-                        ThumbnailShimmerPlaceholder(Modifier.fillMaxSize())
-                    }
+        if (showFrameBox) {
+            val shape = RoundedCornerShape(10.dp)
+            Box(
+                modifier = Modifier
+                    .size(width = cardWidthDp.dp, height = cardHeightDp.dp)
+                    .shadow(if (visible) 10.dp else 0.dp, shape, clip = false)
+                    .clip(shape)
+                    .background(Color.Black)
+                    .border(1.5.dp, Color.White.copy(alpha = 0.9f), shape)
+            ) {
+                val frame = preview.frame
+                if (frame == null && !liveFrameReady && visible) {
+                    ThumbnailShimmerPlaceholder(Modifier.fillMaxSize())
                 }
-                Spacer(Modifier.height(6.dp))
+                if (frame != null) {
+                    ThumbnailFrameCanvas(frame, Modifier.fillMaxSize())
+                }
+                if (useLivePlayer) {
+                    val showTexture = liveFrameReady && (!preferCachedFrame || frame == null)
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                isOpaque = true
+                                scrubPlayer.attachTextureView(this)
+                            }
+                        },
+                        update = { tv -> scrubPlayer.attachTextureView(tv) },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = if (showTexture) 1f else 0f }
+                    )
+                }
             }
+            Spacer(Modifier.height(6.dp))
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = if (showFrameBox) Modifier.width(cardWidthDp.dp) else Modifier
+        ) {
             Text(
                 text = formatMediaPreviewClock(timeMs),
                 color = Color.White,
+                maxLines = 1,
+                softWrap = false,
                 style = TextStyle(
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -111,7 +147,7 @@ internal fun VideoSeekPreviewCard(
                 ),
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
-                    .background(Color.Black.copy(alpha = 0.74f))
+                    .background(Color.Black.copy(alpha = 0.78f))
                     .padding(horizontal = 10.dp, vertical = 3.dp)
             )
         }

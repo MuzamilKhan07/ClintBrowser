@@ -14,7 +14,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import okhttp3.Request
 import org.json.JSONArray
 import java.io.ByteArrayOutputStream
@@ -267,6 +267,22 @@ internal object VideoThumbnailParser {
     }
 }
 
+internal fun originOf(url: String): String? {
+    if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) return null
+    val uri = runCatching { URI(url) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.takeIf { it.isNotBlank() } ?: return null
+    val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+    val defaultPort = (scheme.equals("http", true) && uri.port == 80) || (scheme.equals("https", true) && uri.port == 443)
+    val port = if (uri.port > 0 && !defaultPort) ":${uri.port}" else ""
+    return "$scheme://$host$port"
+}
+
+internal fun withOriginHeader(headers: Map<String, String>, pageUrl: String): Map<String, String> {
+    if (headers.keys.any { it.equals("Origin", ignoreCase = true) }) return headers
+    val origin = originOf(pageUrl) ?: return headers
+    return LinkedHashMap(headers).apply { put("Origin", origin) }
+}
+
 internal data class VideoThumbnailSheet(val bitmap: ImageBitmap, val scale: Float = 1f)
 
 internal class VideoThumbnailSheetCache {
@@ -274,7 +290,7 @@ internal class VideoThumbnailSheetCache {
     companion object {
         private const val MAX_SHEET_BYTES = 8 * 1024 * 1024
         private const val MAX_SHEET_DIMENSION = 4096
-        private const val CACHE_MAX_KB = 24 * 1024
+        private const val CACHE_MAX_KB = 32 * 1024
         private const val READ_CHUNK_BYTES = 16 * 1024
         private const val CALL_TIMEOUT_SECONDS = 12L
     }
@@ -310,7 +326,7 @@ internal class VideoThumbnailSheetCache {
         val winner = inFlight.putIfAbsent(url, deferred)
         if (winner != null) return winner.await()
 
-        scope.async(Dispatchers.IO) {
+        scope.launch(Dispatchers.IO) {
             try {
                 val decoded = fetchAndDecode(url, pageUrl, headers)
                 if (decoded != null) {
@@ -341,7 +357,7 @@ internal class VideoThumbnailSheetCache {
 
     private fun fetchAndDecode(url: String, pageUrl: String, headers: Map<String, String>): VideoThumbnailSheet? {
         val builder = Request.Builder().url(url).header("Accept", "image/webp,image/avif,image/*,*/*;q=0.8")
-        StreamRequestHeaders.apply(builder, url, pageUrl, "", "", headers)
+        StreamRequestHeaders.apply(builder, url, pageUrl, "", "", withOriginHeader(headers, pageUrl))
         val bytes = readBytes(builder.build()) ?: return null
         return decodeRgb565(bytes)
     }

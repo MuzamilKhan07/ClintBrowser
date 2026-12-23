@@ -226,12 +226,18 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
     var seekBarWidthPx by remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
     val thumbnailProvider = remember(context) { VideoThumbnailProvider(context.applicationContext) }
+    val scrubPlayer = remember(context, thumbnailProvider) {
+        VideoScrubPlayer(context.applicationContext) { timeMs, bitmap ->
+            thumbnailProvider.putExternalFrame(timeMs, bitmap)
+        }
+    }
     val title = controller.title
 
-    DisposableEffect(thumbnailProvider, video) {
+    DisposableEffect(thumbnailProvider, scrubPlayer, video) {
         video.passiveFrameHandler = { timeMs, dataUrl -> thumbnailProvider.onPassiveFrame(timeMs, dataUrl) }
         onDispose {
             video.passiveFrameHandler = null
+            scrubPlayer.release()
             thumbnailProvider.release()
         }
     }
@@ -257,6 +263,24 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
             pageUrl = video.thumbnailPageUrl,
             userAgent = video.thumbnailUserAgent,
             currentPositionMs = video.positionMs
+        )
+    }
+    LaunchedEffect(
+        video.durationMs,
+        video.thumbnailMedia,
+        video.thumbnailVideoUrl,
+        video.thumbnailPageUrl,
+        video.thumbnailUserAgent,
+        thumbnailProvider.state.hasStoryboard
+    ) {
+        scrubPlayer.updateSources(
+            durationMs = video.durationMs,
+            mediaSources = video.thumbnailMedia,
+            directVideoUrl = video.thumbnailVideoUrl,
+            pageUrl = video.thumbnailPageUrl,
+            userAgent = video.thumbnailUserAgent,
+            currentPositionMs = video.positionMs,
+            suspendForStoryboard = thumbnailProvider.state.hasStoryboard
         )
     }
 
@@ -344,6 +368,7 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
                         onDragEnd = {
                             if (mode == 1) {
                                 scrubMs?.let { controller.seek(it) }
+                                scrubPlayer.onScrubEnd()
                                 thumbnailProvider.onScrubEnd()
                             }
                             if (rememberLevels) {
@@ -355,7 +380,10 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
                             mode = 0
                         },
                         onDragCancel = {
-                            if (mode == 1) thumbnailProvider.onScrubEnd()
+                            if (mode == 1) {
+                                scrubPlayer.onScrubEnd()
+                                thumbnailProvider.onScrubEnd()
+                            }
                             gestureScrubbing = false
                             scrubMs = null
                             mode = 0
@@ -378,7 +406,11 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
                                     val target = (startPosition + (total.x / size.width * 90_000f).toLong()).coerceIn(0L, video.durationMs.coerceAtLeast(0L))
                                     gestureScrubbing = true
                                     scrubMs = target
-                                    thumbnailProvider.onScrub(target)
+                                    if (!thumbnailProvider.state.hasStoryboard && scrubPlayer.active) {
+                                        scrubPlayer.onScrub(target)
+                                    } else {
+                                        thumbnailProvider.onScrub(target)
+                                    }
                                 }
                                 2 -> {
                                     val value = (startBrightness - total.y / size.height).coerceIn(0.01f, 1f)
@@ -403,8 +435,7 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
             modifier = Modifier.fillMaxSize()
         ) {
             Box(Modifier.fillMaxSize()) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .fillMaxWidth()
@@ -412,31 +443,62 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
                         .windowInsetsPadding(WindowInsets.displayCutout)
                         .padding(horizontal = 4.dp, vertical = 8.dp)
                 ) {
-                    PlayerIcon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.video_player_exit)) { controller.exit() }
-                    Text(
-                        title,
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).padding(end = 8.dp)
-                    )
-                    val trackButtons = listOf(
-                        Triple(VideoPanel.SUBTITLES, Icons.Filled.ClosedCaption, R.string.video_player_subtitles) to video.subtitles,
-                        Triple(VideoPanel.AUDIO, Icons.Filled.Audiotrack, R.string.video_player_audio) to video.audioTracks,
-                        Triple(VideoPanel.QUALITY, Icons.Filled.HighQuality, R.string.video_player_quality) to video.qualities
-                    )
-                    trackButtons.forEach { (button, options) ->
-                        if (options.size > 1) {
-                            PlayerIcon(
-                                button.second,
-                                stringResource(button.third),
-                                tint = if (panel == button.first) activeColor else iconColor
-                            ) {
-                                touchStamp++
-                                panel = if (panel == button.first) null else button.first
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        PlayerIcon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.video_player_exit)) { controller.exit() }
+                        Text(
+                            title,
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        val trackButtons = listOf(
+                            Triple(VideoPanel.SUBTITLES, Icons.Filled.ClosedCaption, R.string.video_player_subtitles) to video.subtitles,
+                            Triple(VideoPanel.AUDIO, Icons.Filled.Audiotrack, R.string.video_player_audio) to video.audioTracks,
+                            Triple(VideoPanel.QUALITY, Icons.Filled.HighQuality, R.string.video_player_quality) to video.qualities
+                        )
+                        trackButtons.forEach { (button, options) ->
+                            if (options.size > 1) {
+                                PlayerIcon(
+                                    button.second,
+                                    stringResource(button.third),
+                                    tint = if (panel == button.first) activeColor else iconColor
+                                ) {
+                                    touchStamp++
+                                    panel = if (panel == button.first) null else button.first
+                                }
                             }
                         }
+                    }
+                    when (panel) {
+                        VideoPanel.QUALITY -> Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                            TrackChoiceRow(video.qualities, alignEnd = true) {
+                                touchStamp++
+                                controller.selectQuality(it)
+                                panel = null
+                            }
+                        }
+                        VideoPanel.AUDIO -> Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                            TrackChoiceRow(video.audioTracks, alignEnd = true) { id ->
+                                touchStamp++
+                                val chosen = video.audioTracks.firstOrNull { it.id == id }?.label
+                                controller.selectAudio(id)
+                                if (chosen != null) showFeedback("${context.getString(R.string.video_player_audio)}: $chosen")
+                                panel = null
+                            }
+                        }
+                        VideoPanel.SUBTITLES -> Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                            TrackChoiceRow(video.subtitles, alignEnd = true) {
+                                touchStamp++
+                                controller.selectSubtitle(it)
+                                panel = null
+                            }
+                        }
+                        else -> Unit
                     }
                 }
 
@@ -496,19 +558,7 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
                                 controller.setFit(it)
                             }
                         )
-                        VideoPanel.QUALITY -> TrackChoiceRow(video.qualities) {
-                            touchStamp++
-                            controller.selectQuality(it)
-                        }
-                        VideoPanel.AUDIO -> TrackChoiceRow(video.audioTracks) {
-                            touchStamp++
-                            controller.selectAudio(it)
-                        }
-                        VideoPanel.SUBTITLES -> TrackChoiceRow(video.subtitles) {
-                            touchStamp++
-                            controller.selectSubtitle(it)
-                        }
-                        null -> Unit
+                        else -> Unit
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val position = scrubMs ?: video.positionMs
@@ -527,11 +577,16 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
                                     val target = (it * video.durationMs).toLong().coerceIn(0L, video.durationMs)
                                     gestureScrubbing = false
                                     scrubMs = target
-                                    thumbnailProvider.onScrub(target)
+                                    if (!thumbnailProvider.state.hasStoryboard && scrubPlayer.active) {
+                                        scrubPlayer.onScrub(target)
+                                    } else {
+                                        thumbnailProvider.onScrub(target)
+                                    }
                                 },
                                 onValueChangeFinished = {
                                     scrubMs?.let { controller.seek(it) }
                                     scrubMs = null
+                                    scrubPlayer.onScrubEnd()
                                     thumbnailProvider.onScrubEnd()
                                 },
                                 modifier = Modifier
@@ -646,6 +701,7 @@ private fun VideoPlayerOverlayContent(video: VideoUiState, controller: VideoPlay
                 anchorCenterXPx = anchorX,
                 containerWidthPx = overlayWidthPx,
                 preview = thumbnailProvider.state,
+                scrubPlayer = scrubPlayer,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .graphicsLayer { translationY = -anchorYOffset }
@@ -734,11 +790,12 @@ private fun OverlayChip(text: String, modifier: Modifier = Modifier, icon: Image
 }
 
 @Composable
-private fun TrackChoiceRow(options: List<VideoTrackOption>, onSelect: (String) -> Unit) {
+private fun TrackChoiceRow(options: List<VideoTrackOption>, alignEnd: Boolean = false, onSelect: (String) -> Unit) {
     ChoiceRow(
         options = options,
         selected = { it.selected },
         label = { it.label },
+        alignEnd = alignEnd,
         onSelect = { onSelect(it.id) }
     )
 }
@@ -748,11 +805,12 @@ private fun <T> ChoiceRow(
     options: List<T>,
     selected: (T) -> Boolean,
     label: @Composable (T) -> String,
+    alignEnd: Boolean = false,
     onSelect: (T) -> Unit
 ) {
     val colors = LocalClintColors.current
     Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, if (alignEnd) Alignment.End else Alignment.Start),
         modifier = Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())

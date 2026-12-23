@@ -69,12 +69,14 @@ internal class VideoThumbnailPreviewState {
     var loading by mutableStateOf(false)
     var aspectRatio by mutableFloatStateOf(16f / 9f)
     var hasSource by mutableStateOf(false)
+    var hasStoryboard by mutableStateOf(false)
 
     fun reset() {
         frame = null
         loading = false
         aspectRatio = 16f / 9f
         hasSource = false
+        hasStoryboard = false
     }
 }
 
@@ -108,14 +110,15 @@ internal class VideoThumbnailProvider(
     companion object {
         private const val TARGET_WIDTH = 288
         private const val TARGET_HEIGHT = 162
-        private const val FRAME_CACHE_MAX_KB = 8 * 1024
-        private const val PASSIVE_MAX_FRAMES = 96
+        private const val FRAME_CACHE_MAX_KB = 12 * 1024
+        private const val PASSIVE_MAX_FRAMES = 180
         private const val NEAREST_FALLBACK_WINDOW_MS = 15_000L
-        private const val REMOTE_COALESCE_MS = 45L
+        private const val REMOTE_COALESCE_MS = 16L
         private const val MAX_VTT_BYTES = 2 * 1024 * 1024
         private const val MAX_SEGMENT_BYTES = 4 * 1024 * 1024
         private const val TS_PREFIX_CAP_BYTES = 1536 * 1024
         private const val TS_PACKET_SIZE = 188
+        private const val TS_SYNC_BYTE = 0x47.toByte()
         private const val MAX_DATA_URL_CHARS = 180_000
         private const val READ_CHUNK_BYTES = 16 * 1024
         private const val CALL_TIMEOUT_SECONDS = 10L
@@ -218,7 +221,8 @@ internal class VideoThumbnailProvider(
             val parsed = VideoThumbnailTrack(jsCues.sortedBy { it.startMs })
             track = parsed
             trackPageUrl = pageUrl
-            trackHeaders = buildBaseHeaders(pageUrl, userAgent)
+            trackHeaders = withOriginHeader(buildBaseHeaders(pageUrl, userAgent), pageUrl)
+            state.hasStoryboard = true
             prefetchAround(currentPositionMs)
         }
 
@@ -232,7 +236,8 @@ internal class VideoThumbnailProvider(
                     if (resolved != null) {
                         track = resolved
                         trackPageUrl = source.pageUrl.ifBlank { pageUrl }
-                        trackHeaders = source.headers.ifEmpty { buildBaseHeaders(pageUrl, userAgent) }
+                        trackHeaders = withOriginHeader(source.headers.ifEmpty { buildBaseHeaders(pageUrl, userAgent) }, trackPageUrl)
+                        state.hasStoryboard = true
                         prefetchAround(currentPositionMs)
                         if (scrubActive) scrubRequests.value?.let { applyInstantIfCached(it) }
                         break
@@ -244,6 +249,29 @@ internal class VideoThumbnailProvider(
                 configureFallbackSource(directVideoUrl, mediaSources, pageUrl, userAgent)
             }
         }
+    }
+
+    fun putExternalFrame(timeMs: Long, bitmap: Bitmap) {
+        if (durationMs <= 0L) {
+            bitmap.recycle()
+            return
+        }
+        val bucket = bucketFor(timeMs)
+        val image = bitmap.asImageBitmap()
+        frameCache.put(bucket, image)
+        if (scrubActive && state.frame == null) {
+            state.frame = VideoThumbnailFrame(image)
+        }
+    }
+
+    fun hasCachedExactFrame(timeMs: Long): Boolean {
+        val currentTrack = track
+        if (currentTrack != null) {
+            val cue = currentTrack.cueAt(timeMs) ?: return false
+            return sheetCache.getCached(cue.imageUrl) != null
+        }
+        val bucket = bucketFor(timeMs)
+        return frameCache.get(bucket) != null || passiveFrames.containsKey(bucket)
     }
 
     fun onPassiveFrame(timeMs: Long, dataUrl: String?) {
@@ -437,6 +465,7 @@ internal class VideoThumbnailProvider(
         if (index < 0) return
         val neighbors = listOfNotNull(
             currentTrack.sheetUrlAt(index + 1),
+            currentTrack.sheetUrlAt(index + 2),
             currentTrack.sheetUrlAt(index - 1)
         )
         neighbors.forEach { url ->
@@ -809,7 +838,7 @@ internal class VideoThumbnailProvider(
         truncateTs: Boolean
     ): ByteArray? = withContext(Dispatchers.IO) {
         val builder = Request.Builder().url(spec.url)
-        StreamRequestHeaders.apply(builder, spec.url, pageUrl, "", "", headers)
+        StreamRequestHeaders.apply(builder, spec.url, pageUrl, "", "", withOriginHeader(headers, pageUrl))
         builder.header("Accept-Encoding", "identity")
         if (spec.byteRangeOffset != null && spec.byteRangeLength != null && spec.byteRangeLength > 0L) {
             val end = spec.byteRangeOffset + spec.byteRangeLength - 1
@@ -831,9 +860,15 @@ internal class VideoThumbnailProvider(
                 }
                 val bytes = out.toByteArray()
                 if (bytes.isEmpty()) return@use null
-                if (truncateTs && bytes.size >= cap && bytes[0] == 0x47.toByte()) {
-                    val aligned = (bytes.size / TS_PACKET_SIZE) * TS_PACKET_SIZE
-                    if (aligned > TS_PACKET_SIZE) return@use bytes.copyOf(aligned)
+                if (truncateTs) {
+                    val syncStart = findTsSyncOffset(bytes)
+                    if (syncStart >= 0) {
+                        val available = bytes.size - syncStart
+                        val aligned = (available / TS_PACKET_SIZE) * TS_PACKET_SIZE
+                        if (aligned > TS_PACKET_SIZE && (syncStart > 0 || aligned < available)) {
+                            return@use bytes.copyOfRange(syncStart, syncStart + aligned)
+                        }
+                    }
                 }
                 bytes
             }
@@ -846,9 +881,23 @@ internal class VideoThumbnailProvider(
         }
     }
 
+    private fun findTsSyncOffset(bytes: ByteArray): Int {
+        val maxSearch = minOf(bytes.size - TS_PACKET_SIZE * 2 - 1, 64 * 1024)
+        if (maxSearch < 0) return -1
+        for (i in 0..maxSearch) {
+            if (bytes[i] == TS_SYNC_BYTE &&
+                bytes[i + TS_PACKET_SIZE] == TS_SYNC_BYTE &&
+                bytes[i + TS_PACKET_SIZE * 2] == TS_SYNC_BYTE
+            ) {
+                return i
+            }
+        }
+        return -1
+    }
+
     private fun fetchText(url: String, pageUrl: String, headers: Map<String, String>, maxBytes: Int): String? {
         val builder = Request.Builder().url(url)
-        StreamRequestHeaders.apply(builder, url, pageUrl, "", "", headers)
+        StreamRequestHeaders.apply(builder, url, pageUrl, "", "", withOriginHeader(headers, pageUrl))
         return try {
             httpClient.newCall(builder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return null
@@ -886,10 +935,8 @@ internal class VideoThumbnailProvider(
     }
 
     private fun bucketStepMs(): Long = when {
-        durationMs <= 120_000L -> 1_000L
-        durationMs <= 600_000L -> 2_000L
-        durationMs <= 1_800_000L -> 4_000L
-        else -> 6_000L
+        durationMs <= 5_400_000L -> 1_000L
+        else -> 2_000L
     }
 
     private fun bucketFor(timeMs: Long): Long {
@@ -897,12 +944,15 @@ internal class VideoThumbnailProvider(
         return (timeMs.coerceAtLeast(0L) / step) * step
     }
 
-    private fun buildBaseHeaders(pageUrl: String, userAgent: String): Map<String, String> = buildMap {
-        if (userAgent.isNotBlank()) put("User-Agent", userAgent)
-        if (pageUrl.startsWith("http://", ignoreCase = true) || pageUrl.startsWith("https://", ignoreCase = true)) {
-            put("Referer", pageUrl)
-        }
-    }
+    private fun buildBaseHeaders(pageUrl: String, userAgent: String): Map<String, String> = withOriginHeader(
+        buildMap {
+            if (userAgent.isNotBlank()) put("User-Agent", userAgent)
+            if (pageUrl.startsWith("http://", ignoreCase = true) || pageUrl.startsWith("https://", ignoreCase = true)) {
+                put("Referer", pageUrl)
+            }
+        },
+        pageUrl
+    )
 
     private fun parseAttributes(s: String): Map<String, String> {
         val result = mutableMapOf<String, String>()
@@ -1018,7 +1068,7 @@ private class BufferedRangeDataSource(
 
     private fun fetchRange(start: Long, end: Long): ByteArray? {
         val builder = Request.Builder().url(url)
-        StreamRequestHeaders.apply(builder, url, pageUrl, "", "", headers)
+        StreamRequestHeaders.apply(builder, url, pageUrl, "", "", withOriginHeader(headers, pageUrl))
         builder.header("Accept-Encoding", "identity")
         builder.header("Range", "bytes=$start-$end")
         val want = (end - start + 1).toInt()

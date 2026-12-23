@@ -118,6 +118,21 @@
         }
       }
     } catch (e) {}
+    try {
+      if (window.performance && typeof window.performance.getEntriesByType === "function") {
+        var entries = window.performance.getEntriesByType("resource");
+        var start = Math.max(0, entries.length - 250);
+        for (var eIdx = start; eIdx < entries.length; eIdx++) {
+          var name = entries[eIdx] && entries[eIdx].name;
+          if (!name || typeof name !== "string") continue;
+          if (THUMB_RE.test(name) && /\.(?:vtt|bif|json)(?:[?#]|$)/i.test(name)) {
+            pushThumbUrl(out, seen, name);
+          } else if (/\.(?:vtt)(?:[?#]|$)/i.test(name) && THUMB_RE.test(name)) {
+            pushThumbUrl(out, seen, name);
+          }
+        }
+      }
+    } catch (e) {}
     return out;
   }
 
@@ -172,14 +187,14 @@
 
   function capturePassiveThumb() {
     var v = act;
-    if (!v || !B.thumbFrame || thumbTainted || thumbCount >= 96) return;
+    if (!v || !B.thumbFrame || thumbTainted || thumbCount >= 180) return;
     if (v.paused || v.ended || v.readyState < 2 || !(v.videoWidth > 0) || !(v.videoHeight > 0)) return;
     var dur = v.duration;
     if (!isFinite(dur) || dur <= 0) return;
     var src = v.currentSrc || v.src || "";
     resetPassiveThumb(src);
     if (thumbTainted) return;
-    var step = dur <= 120 ? 1 : dur <= 600 ? 2 : dur <= 1800 ? 4 : 6;
+    var step = dur <= 5400 ? 1 : 2;
     var bucket = Math.floor((v.currentTime || 0) / step) * step;
     if (thumbBuckets[bucket]) return;
     try {
@@ -194,7 +209,7 @@
       if (thumbCanvas.width !== w) thumbCanvas.width = w;
       if (thumbCanvas.height !== h) thumbCanvas.height = h;
       thumbCtx.drawImage(v, 0, 0, w, h);
-      var dataUrl = thumbCanvas.toDataURL("image/jpeg", 0.6);
+      var dataUrl = thumbCanvas.toDataURL("image/jpeg", 0.58);
       if (dataUrl && dataUrl.length < 160000) {
         thumbBuckets[bucket] = 1;
         thumbCount++;
@@ -203,6 +218,231 @@
     } catch (e) {
       thumbTainted = true;
     }
+  }
+
+  var audioEngine = null;
+
+  function findHlsInstance(v) {
+    var keys = ["hls", "hlsPlayer", "hlsInstance", "__hls__", "_hls"];
+    var i, obj;
+    for (i = 0; i < keys.length; i++) {
+      try {
+        obj = window[keys[i]];
+        if (obj && obj.audioTracks && typeof obj.audioTrack === "number") return obj;
+      } catch (e) {}
+    }
+    var el = v;
+    for (var depth = 0; el && depth < 8; depth++) {
+      for (i = 0; i < keys.length; i++) {
+        try {
+          obj = el[keys[i]];
+          if (obj && obj.audioTracks && typeof obj.audioTrack === "number") return obj;
+        } catch (e) {}
+      }
+      try {
+        if (el.player && el.player.hls && el.player.hls.audioTracks && typeof el.player.hls.audioTrack === "number") {
+          return el.player.hls;
+        }
+      } catch (e) {}
+      el = el.parentElement;
+    }
+    try {
+      if (window.player && window.player.hls && window.player.hls.audioTracks) return window.player.hls;
+      if (window.art && window.art.hls && window.art.hls.audioTracks) return window.art.hls;
+    } catch (e) {}
+    try {
+      var vjs = window.videojs;
+      var players = vjs && typeof vjs.getPlayers === "function" ? vjs.getPlayers() : null;
+      if (players) {
+        var pkeys = Object.keys(players);
+        for (i = 0; i < pkeys.length && i < 6; i++) {
+          var p = players[pkeys[i]];
+          var tech = p && typeof p.tech === "function" ? p.tech(true) : null;
+          var h = tech && ((tech.vhs && tech.vhs.playlists) ? null : tech.hls || tech.hls_);
+          if (h && h.audioTracks && typeof h.audioTrack === "number") return h;
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function findShakaInstance(v) {
+    var candidates = [window.shakaPlayer, window.player, v && v.shaka, v && v.shakaPlayer];
+    var el = v;
+    for (var d = 0; el && d < 6; d++) {
+      candidates.push(el.shaka, el.shakaPlayer, el.player);
+      el = el.parentElement;
+    }
+    for (var i = 0; i < candidates.length; i++) {
+      var p = candidates[i];
+      try {
+        if (p && typeof p.getAudioLanguagesAndRoles === "function" && typeof p.selectAudioLanguage === "function") {
+          return p;
+        }
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  function findDashInstance(v) {
+    var candidates = [window.dashPlayer, window.dash, window.player, v && v.dash];
+    var el = v;
+    for (var d = 0; el && d < 6; d++) {
+      candidates.push(el.dash, el.dashPlayer, el.player);
+      el = el.parentElement;
+    }
+    for (var i = 0; i < candidates.length; i++) {
+      var p = candidates[i];
+      try {
+        if (p && typeof p.getTracksFor === "function" && typeof p.setCurrentTrack === "function") {
+          return p;
+        }
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  function collectAudioTracks(v) {
+    audioEngine = null;
+    var out = [], i;
+
+    // 1. Native HTML5 video.audioTracks
+    try {
+      if (v.audioTracks && v.audioTracks.length > 1) {
+        for (i = 0; i < v.audioTracks.length; i++) {
+          var nt = v.audioTracks[i];
+          out.push({ i: i, l: String(nt.label || ""), g: String(nt.language || ""), on: !!nt.enabled });
+        }
+        audioEngine = { kind: "native", ref: v.audioTracks };
+        return out;
+      }
+    } catch (e) {}
+
+    // 2. HLS.js (used by FlyStream, yflix, ArtPlayer, Plyr, custom React players)
+    try {
+      var hls = findHlsInstance(v);
+      if (hls && hls.audioTracks && hls.audioTracks.length > 1) {
+        var cur = hls.audioTrack;
+        for (i = 0; i < hls.audioTracks.length; i++) {
+          var ht = hls.audioTracks[i];
+          out.push({ i: i, l: String(ht.name || ht.label || ""), g: String(ht.lang || ""), on: i === cur });
+        }
+        audioEngine = { kind: "hls", ref: hls };
+        return out;
+      }
+    } catch (e) {}
+
+    // 3. JWPlayer
+    try {
+      var jw = window.jwplayer;
+      if (typeof jw === "function") {
+        for (i = 0; i < 6; i++) {
+          var jp = jw(i);
+          if (!jp || typeof jp.getAudioTracks !== "function") break;
+          var jts = jp.getAudioTracks() || [];
+          if (jts.length > 1) {
+            var jcur = typeof jp.getCurrentAudioTrack === "function" ? jp.getCurrentAudioTrack() : 0;
+            for (var j = 0; j < jts.length; j++) {
+              var jt = jts[j] || {};
+              out.push({ i: j, l: String(jt.name || jt.label || ""), g: String(jt.language || ""), on: j === jcur });
+            }
+            audioEngine = { kind: "jw", ref: jp };
+            return out;
+          }
+        }
+      }
+    } catch (e) {}
+
+    // 4. Video.js
+    try {
+      var vjs = window.videojs;
+      var players = vjs && typeof vjs.getPlayers === "function" ? vjs.getPlayers() : null;
+      if (players) {
+        var pkeys = Object.keys(players);
+        for (i = 0; i < pkeys.length && i < 6; i++) {
+          var vp = players[pkeys[i]];
+          var vat = vp && typeof vp.audioTracks === "function" ? vp.audioTracks() : null;
+          if (vat && vat.length > 1) {
+            for (var k = 0; k < vat.length; k++) {
+              var vt = vat[k];
+              out.push({ i: k, l: String(vt.label || ""), g: String(vt.language || ""), on: !!vt.enabled });
+            }
+            audioEngine = { kind: "native", ref: vat };
+            return out;
+          }
+        }
+      }
+    } catch (e) {}
+
+    // 5. Shaka Player
+    try {
+      var shaka = findShakaInstance(v);
+      if (shaka) {
+        var slist = shaka.getAudioLanguagesAndRoles() || [];
+        if (slist.length > 1) {
+          var activeLang = "", activeRole = "";
+          if (typeof shaka.getVariantTracks === "function") {
+            var variants = shaka.getVariantTracks() || [];
+            for (i = 0; i < variants.length; i++) {
+              if (variants[i] && variants[i].active) {
+                activeLang = variants[i].language || "";
+                activeRole = (variants[i].roles && variants[i].roles[0]) || "";
+                break;
+              }
+            }
+          }
+          for (i = 0; i < slist.length; i++) {
+            var item = slist[i] || {};
+            var lang = String(item.language || "");
+            var role = String(item.role || "");
+            out.push({ i: i, l: String(item.label || role || ""), g: lang, on: lang === activeLang && (!activeRole || role === activeRole) });
+          }
+          audioEngine = { kind: "shaka", ref: shaka, list: slist };
+          return out;
+        }
+      }
+    } catch (e) {}
+
+    // 6. dash.js
+    try {
+      var dash = findDashInstance(v);
+      if (dash) {
+        var dts = dash.getTracksFor("audio") || [];
+        if (dts.length > 1) {
+          var dcur = typeof dash.getCurrentTrackFor === "function" ? dash.getCurrentTrackFor("audio") : null;
+          for (i = 0; i < dts.length; i++) {
+            var dt = dts[i] || {};
+            var label = dt.labels && dt.labels[0] && dt.labels[0].text ? dt.labels[0].text : (dt.label || "");
+            out.push({ i: i, l: String(label || ""), g: String(dt.lang || ""), on: dcur === dt || (dcur && dt.id !== undefined && dcur.id === dt.id) });
+          }
+          audioEngine = { kind: "dash", ref: dash, list: dts };
+          return out;
+        }
+      }
+    } catch (e) {}
+
+    return out;
+  }
+
+  function switchAudioTrack(idx) {
+    var eng = audioEngine;
+    if (!eng || idx < 0) return;
+    try {
+      if (eng.kind === "native") {
+        for (var i = 0; i < eng.ref.length; i++) eng.ref[i].enabled = (i === idx);
+      } else if (eng.kind === "hls") {
+        eng.ref.audioTrack = idx;
+      } else if (eng.kind === "jw") {
+        eng.ref.setCurrentAudioTrack(idx);
+      } else if (eng.kind === "shaka") {
+        var item = eng.list && eng.list[idx];
+        if (item) eng.ref.selectAudioLanguage(item.language || "", item.role || "");
+      } else if (eng.kind === "dash") {
+        var tr = eng.list && eng.list[idx];
+        if (tr) eng.ref.setCurrentTrack(tr);
+      }
+    } catch (e) {}
+    setTimeout(push, 250);
   }
 
   function ownTrack(v) {
@@ -433,6 +673,8 @@
       payload.ua = navigator.userAgent || "";
       var th = collectThumbTracks(v);
       var tc = collectThumbCues(v);
+      var at = collectAudioTracks(v);
+      if (at.length) payload.at = at;
       var sig = directSrc + "|" + th.join(",") + "|" + tc.length;
       if (sig !== lastThumbSig) {
         lastThumbSig = sig;
@@ -465,7 +707,7 @@
     blockExit(true);
     lastThumbSig = "";
     timer = setInterval(push, 500);
-    thumbTimer = setInterval(capturePassiveThumb, 3000);
+    thumbTimer = setInterval(capturePassiveThumb, 1000);
     capturePassiveThumb();
     push();
   }
@@ -474,6 +716,7 @@
     if (!act) return;
     var v = act;
     act = null;
+    audioEngine = null;
     try { setOwnSub(v, null); } catch (e) {}
     clearBlur();
     clearInterval(timer);
@@ -573,6 +816,9 @@
       else if (c === "subcues") {
         pageSubs(v, -1);
         setOwnSub(v, x);
+      }
+      else if (c === "audio") {
+        switchAudioTrack(x);
       }
     } catch (e) {}
     push();
